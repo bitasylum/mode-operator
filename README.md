@@ -37,22 +37,44 @@ change of `spec.mode` against that copy.
 
 ## Install
 
+Each release publishes the chart to GHCR as an OCI artifact, with the same
+version as the release and its image:
+
 ```sh
 kubectl create namespace mode-operator-system
 kubectl label namespace mode-operator-system pod-security.kubernetes.io/enforce=restricted
-helm install mode-operator ./dist/chart --namespace mode-operator-system
+helm install mode-operator oci://ghcr.io/bitasylum/charts/mode-operator \
+  --version <version> --namespace mode-operator-system
+```
+
+`<version>` is a release without its `v`, for example `0.1.0`. To see every
+value the chart takes, run `helm show values
+oci://ghcr.io/bitasylum/charts/mode-operator --version <version>`. To move to
+another release, run `helm upgrade mode-operator
+oci://ghcr.io/bitasylum/charts/mode-operator --version <version> --namespace
+mode-operator-system`. The upgrade updates the CRDs too. Add `-f values.yaml`
+or `--set` to either command to change values.
+
+**To install a development build instead**, or before the first release,
+install the chart from a checkout and choose an image built from main:
+
+```sh
+helm install mode-operator ./dist/chart --namespace mode-operator-system \
+  --set image.tag=sha-<commit>
 ```
 
 - **Images** are published to `ghcr.io/bitasylum/mode-operator` for amd64
   and arm64, with an SBOM and signed build provenance: `main` and
   `sha-<commit>` from every push to main, and `<version>` and
   `<major>.<minor>` from each `v<version>` tag on main. There is no `latest`.
-  Until the first release, the chart's default tag (its appVersion) doesn't
-  exist, so install a build with `--set image.tag=sha-<commit>`. `main` moves
-  with every push, and the chart's `IfNotPresent` pull policy keeps whichever
-  `main` a node pulled first. Check an image's provenance with `gh attestation
-  verify oci://ghcr.io/bitasylum/mode-operator:<tag> --repo
-  bitasylum/mode-operator`.
+  A chart from a checkout defaults to its appVersion, which only a release
+  has an image for, so set `image.tag` with it. Prefer `sha-<commit>` to
+  `main`: `main` moves with every push, and the chart's `IfNotPresent` pull
+  policy keeps whichever `main` a node pulled first. Check an image's
+  provenance with `gh attestation verify
+  oci://ghcr.io/bitasylum/mode-operator:<tag> --repo bitasylum/mode-operator`.
+- **Charts** are published only from `v<version>` tags on main, to
+  `oci://ghcr.io/bitasylum/charts/mode-operator`.
 - **Use the release name `mode-operator`.** Objects are named
   `<release>-<component>` (with the chart name added if the release name
   doesn't contain it), so this gives the names used here and expected by the
@@ -123,8 +145,7 @@ Workloads keep their replicas while no controller runs.
 2. Install the mode manager. It creates ClusterMode `default` and writes the
    mode. On a test cluster you can create it by hand instead, from
    [config/samples/mode_v1alpha1_clustermode.yaml](config/samples/mode_v1alpha1_clustermode.yaml).
-3. Opt a workload in, as in
-   [config/examples/app-deployment.yaml](config/examples/app-deployment.yaml).
+3. Opt a workload in, as under [Opting a workload in](#opting-a-workload-in).
 4. Watch it:
    ```console
    $ kubectl get clustermode
@@ -134,8 +155,59 @@ Workloads keep their replicas while no controller runs.
 
 ## Opting a workload in
 
-Put the label and annotations on the workload's own metadata, not on its pod
-template, which would roll the pods whenever they changed.
+A Deployment or StatefulSet opts in with one label, which names the
+ClusterMode to follow, and one annotation, which gives its replicas in each
+mode. Put both on the workload's own metadata, not on its pod template,
+which would roll the pods whenever they changed:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingest-worker
+  namespace: ingest
+  labels:
+    mode.bitasylum.org/clustermode: default          # follow ClusterMode "default"
+  annotations:
+    mode.bitasylum.org/replicas: "normal=3,peak=6,offpeak=1"  # 0 in any other mode
+    mode.bitasylum.org/scale-to-zero-delay: "5m"     # optional
+spec:
+  replicas: 0      # only used when the Deployment is created
+  selector:
+    matchLabels:
+      app: ingest-worker
+  template:
+    metadata:
+      labels:
+        app: ingest-worker
+    spec:
+      containers:
+        - name: worker
+          image: registry.example.com/ingest-worker:1.4.2
+```
+
+A StatefulSet takes the same label and annotations.
+[config/examples/app-deployment.yaml](config/examples/app-deployment.yaml)
+has this example with every option explained.
+
+To try it on a workload that is already running, annotate it first and then
+label it. A labelled workload without the annotation gets a
+`MissingAnnotation` warning and keeps its replicas:
+
+```sh
+kubectl -n ingest annotate deployment ingest-worker mode.bitasylum.org/replicas='normal=3,peak=6,offpeak=1'
+kubectl -n ingest label deployment ingest-worker mode.bitasylum.org/clustermode=default
+```
+
+Then check that it took:
+
+- `kubectl -n ingest describe deployment ingest-worker` lists a `ModeApplied`
+  event, or a warning saying what is wrong with the annotations.
+- The ClusterMode's `WORKLOADS` count includes it, and `kubectl get
+  clustermode default -o yaml` lists it with a message while it isn't
+  `Settled`.
+
+The keys:
 
 | Key | Kind | Meaning |
 |---|---|---|
@@ -497,6 +569,19 @@ tag and digest on that line together (`docker buildx imagetools inspect
 golang:<version>` prints the digest), and the image in
 `.devcontainer/devcontainer.json`. Raise go.mod's `go` line only when the code
 needs the newer language.
+
+## Releasing
+
+Push a `v<major>.<minor>.<patch>` tag on main, one tag at a time, for
+example `git tag v0.1.0 && git push origin v0.1.0`. GitHub runs no workflow
+for a push of more than three tags at once. The Image workflow then publishes
+the image under the version, and after it the chart, with its version and
+appVersion set to the tag's.
+
+GHCR creates a new package as private. After the first release, make the
+`charts/mode-operator` package public, in its Package settings under the
+organization's Packages, or `helm install` fails for anyone who isn't logged
+in. The image package is already public.
 
 ## License
 
